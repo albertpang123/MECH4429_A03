@@ -11,9 +11,15 @@ and splits the episode at the failure instant:
 * **before** -- the last 0.5 s before failure (the nominal trim the policy learned),
 * **after**  -- from 0.5 s after failure to the end (the post-fault response).
 
-and reports the mean command on each rotor in both windows, in normalised units and
-in newtons, together with the attitude the vehicle ends up holding. Outputs go to
-``results/<run>/fault_response.{json,csv}``.
+and reports, for each rotor and each window, the mean command, its RMS, and the
+thrust that command actually produces, together with the attitude the vehicle ends
+up holding. Outputs go to ``results/<run>/fault_response.{json,csv}``.
+
+Thrust is accumulated step by step, never derived from the window mean. gpd's force
+model is ``KF * rpm^2``, so a policy that alternates between 0.35 and 0.63 has a mean
+command of 0.49 but a thrust close to trim: converting ``mean(u)`` would understate
+it badly. The dead rotor keeps receiving a command, so every "what the survivors can
+do" figure excludes it explicitly.
 
     python -m eval.fault_response --checkpoint checkpoints/g4_rotor1_fixed
 
@@ -67,6 +73,17 @@ def _mean_or_nan(stack: list[np.ndarray]) -> np.ndarray:
     return np.mean(np.asarray(stack), axis=0) if stack else np.full(4, np.nan)
 
 
+def _rms_or_nan(stack: list[np.ndarray]) -> np.ndarray:
+    """Root-mean-square of a stack of per-step vectors.
+
+    The mean command understates effort whenever the policy toggles between two
+    levels: a run that alternates 0.35 and 0.63 averages 0.49 and looks like it
+    is below trim, while its thrust is essentially the trim value. RMS is the
+    honest companion to the mean in the table.
+    """
+    return np.sqrt(np.mean(np.asarray(stack) ** 2, axis=0)) if stack else np.full(4, np.nan)
+
+
 def run(checkpoint: Path, episodes: int | None, seed_start: int | None, out: Path | None) -> int:
     run_dir = checkpoint.parent
     with open(run_dir / "meta.json", "r", encoding="utf-8") as handle:
@@ -96,6 +113,10 @@ def run(checkpoint: Path, episodes: int | None, seed_start: int | None, out: Pat
     rows: list[dict] = []
     pre_commands: list[np.ndarray] = []
     post_commands: list[np.ndarray] = []
+    pre_rms: list[np.ndarray] = []
+    post_rms: list[np.ndarray] = []
+    pre_thrusts: list[np.ndarray] = []
+    post_thrusts: list[np.ndarray] = []
 
     for episode in range(n_episodes):
         seed = first_seed + episode
@@ -104,6 +125,8 @@ def run(checkpoint: Path, episodes: int | None, seed_start: int | None, out: Pat
 
         before: list[np.ndarray] = []
         after: list[np.ndarray] = []
+        before_thrust: list[np.ndarray] = []
+        after_thrust: list[np.ndarray] = []
         done = terminated = truncated = False
         while not done:
             action, _ = model.predict(obs, deterministic=True)
@@ -111,14 +134,23 @@ def run(checkpoint: Path, episodes: int | None, seed_start: int | None, out: Pat
                               env.action_space.low, env.action_space.high)
             obs, _, terminated, truncated, info = env.step(action)
             t_s = float(info["step"]) * dt
+            # Thrust is accumulated per step rather than derived from the window
+            # mean: gpd's model is KF*rpm^2, so mean(u)^2 is not mean(u^2).
+            thrust = np.asarray(env.applied_thrusts(command), dtype=float)
             if t_fail - 0.5 <= t_s < t_fail - 1e-9:
                 before.append(command)
+                before_thrust.append(thrust)
             elif t_s >= t_fail + 0.5:
                 after.append(command)
+                after_thrust.append(thrust)
             done = bool(terminated or truncated)
 
         mean_before = _mean_or_nan(before)
         mean_after = _mean_or_nan(after)
+        rms_before = _rms_or_nan(before)
+        rms_after = _rms_or_nan(after)
+        thrust_before = _mean_or_nan(before_thrust)
+        thrust_after = _mean_or_nan(after_thrust)
         state = env.state
         roll, pitch, _ = _rpy(state.quaternion)
         survived = bool(truncated)  # reached the time limit
@@ -131,6 +163,10 @@ def run(checkpoint: Path, episodes: int | None, seed_start: int | None, out: Pat
             "length": int(info["step"]),
             **{f"u_before_{i}": float(mean_before[i]) for i in range(4)},
             **{f"u_after_{i}": float(mean_after[i]) for i in range(4)},
+            **{f"u_before_rms_{i}": float(rms_before[i]) for i in range(4)},
+            **{f"u_after_rms_{i}": float(rms_after[i]) for i in range(4)},
+            **{f"thrust_before_{i}": float(thrust_before[i]) for i in range(4)},
+            **{f"thrust_after_{i}": float(thrust_after[i]) for i in range(4)},
             "tilt_end_deg": float(np.rad2deg(np.hypot(roll, pitch))),
             "z_end_m": float(state.position[2]),
             "position_error_end_m": float(info["position_error_m"]),
@@ -141,8 +177,12 @@ def run(checkpoint: Path, episodes: int | None, seed_start: int | None, out: Pat
         # point of looking. Survival is reported separately.
         if len(before):
             pre_commands.append(mean_before)
+            pre_rms.append(rms_before)
+            pre_thrusts.append(thrust_before)
         if len(after):
             post_commands.append(mean_after)
+            post_rms.append(rms_after)
+            post_thrusts.append(thrust_after)
 
         print(f"  episode {episode:2d} seed {seed}: "
               f"{'survived' if survived else info['done_reason']:<12} "
@@ -150,13 +190,21 @@ def run(checkpoint: Path, episodes: int | None, seed_start: int | None, out: Pat
 
     mean_pre = _mean_or_nan(pre_commands)
     mean_post = _mean_or_nan(post_commands)
+    rms_pre = _mean_or_nan(pre_rms)
+    rms_post = _mean_or_nan(post_rms)
+    # Thrust comes from the per-step accumulation, never from the window mean.
     # Through the environment, not through its dynamics object: the two
     # implementations have different force models (the stub's placeholder is
     # linear in the command, gpd's cf2x is KF*rpm^2), and this report has to be
     # right for whichever one the checkpoint was trained on.
-    thrust_pre = env.applied_thrusts(mean_pre)
-    thrust_post = env.applied_thrusts(mean_post)
+    thrust_pre = _mean_or_nan(pre_thrusts)
+    thrust_post = _mean_or_nan(post_thrusts)
     weight = env.mass_kg * 9.81
+    # The dead rotor still receives a command; it produces no thrust. Anything
+    # described as "what the survivors can do" must exclude it.
+    alive = np.ones(4, dtype=bool)
+    alive[int(failed_rotor)] = False
+    survivor_thrust = float(np.sum(thrust_post[alive]))
     survivors = sum(int(r["survived"]) for r in rows)
 
     summary = {
@@ -170,10 +218,14 @@ def run(checkpoint: Path, episodes: int | None, seed_start: int | None, out: Pat
         "weight_n": float(weight),
         "u_before_mean": mean_pre.tolist(),
         "u_after_mean": mean_post.tolist(),
+        "u_before_rms": rms_pre.tolist(),
+        "u_after_rms": rms_post.tolist(),
         "thrust_before_n": thrust_pre.tolist(),
         "thrust_after_n": thrust_post.tolist(),
         "thrust_after_total_n": float(np.sum(thrust_post)),
-        "remaining_share_of_weight": float(np.sum(thrust_post) / weight) if weight else None,
+        "survivor_thrust_after_n": survivor_thrust,
+        "survivor_share_of_weight": float(survivor_thrust / weight) if weight else None,
+        "remaining_share_of_weight": float(survivor_thrust / weight) if weight else None,
         "tilt_end_deg_mean": float(np.mean([r["tilt_end_deg"] for r in rows])),
         "position_error_end_m_mean": float(np.mean([r["position_error_end_m"] for r in rows])),
     }
@@ -190,15 +242,18 @@ def run(checkpoint: Path, episodes: int | None, seed_start: int | None, out: Pat
     print("\n=== what the policy commands after rotor "
           f"{failed_rotor} stops at {fixed['failure_time_s']} s "
           f"({survivors}/{n_episodes} episodes survived) ===")
-    print("  rotor   before   after   change   after (N)")
+    print("  rotor   before   rms    after   rms    change   thrust after (N)")
     for i in range(4):
         tag = "  <- failed" if i == failed_rotor else ""
-        print(f"    R{i}   {mean_pre[i]:6.3f}  {mean_post[i]:6.3f}  "
+        print(f"    R{i}   {mean_pre[i]:6.3f} {rms_pre[i]:6.3f}  "
+              f"{mean_post[i]:6.3f} {rms_post[i]:6.3f}  "
               f"{mean_post[i] - mean_pre[i]:+7.3f}  {thrust_post[i]:8.3f}{tag}")
     print(f"\n  hover command was {hover:.3f} on all four = {np.sum(env.applied_thrusts(np.full(4, hover))):.3f} N"
           f" for a {weight:.3f} N weight")
-    print(f"  after the fault the three survivors sum to {np.sum(thrust_post):.3f} N "
-          f"= {np.sum(thrust_post) / weight * 100:.1f} % of the weight")
+    print(f"  after the fault the three survivors sum to {survivor_thrust:.3f} N "
+          f"= {survivor_thrust / weight * 100:.1f} % of the weight")
+    print("  (R%d is excluded from that sum: it is still commanded "
+          f"{mean_post[failed_rotor]:.3f} but delivers nothing)" % failed_rotor)
     print(f"  mean final tilt {summary['tilt_end_deg_mean']:.1f} deg, "
           f"mean final position error {summary['position_error_end_m_mean']:.3f} m")
     env.close()

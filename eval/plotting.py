@@ -146,13 +146,19 @@ def plot_evaluation(trajectories: list[dict], out_path: str | Path) -> None:
         target[0], target[1], s=54, marker="x", color=INK, linewidth=1.6, zorder=4,
         label="target",
     )
+    # The path folds back on itself, so a plain offset label lands on a curve.
+    # Push the labels clear of the path, draw a leader line, and put the text on
+    # a near-opaque patch so it stays readable wherever the path runs.
+    label_box = dict(boxstyle="round,pad=0.2", facecolor=SURFACE, edgecolor="none", alpha=0.9)
     ax.annotate(
-        "start", xy=pos[0, :2], xytext=(5, 5), textcoords="offset points",
-        color=MUTED, fontsize=9,
+        "start", xy=pos[0, :2], xytext=(-34, 16), textcoords="offset points",
+        color=MUTED, fontsize=9, bbox=label_box,
+        arrowprops=dict(arrowstyle="-", color=MUTED, linewidth=0.7, shrinkA=0, shrinkB=3),
     )
     ax.annotate(
-        "end", xy=pos[-1, :2], xytext=(5, -12), textcoords="offset points",
-        color=INK_SECONDARY, fontsize=9,
+        "end", xy=pos[-1, :2], xytext=(26, -22), textcoords="offset points",
+        color=INK_SECONDARY, fontsize=9, bbox=label_box,
+        arrowprops=dict(arrowstyle="-", color=INK_SECONDARY, linewidth=0.7, shrinkA=0, shrinkB=3),
     )
     ax.legend(loc="upper right")
     ax.set_aspect("equal", adjustable="datalim")
@@ -163,13 +169,12 @@ def plot_evaluation(trajectories: list[dict], out_path: str | Path) -> None:
         "y North (m)",
         grid_axis="both",
     )
-    ax.text(
-        0.02, 0.98,
-        f"return {episode['return']:.1f}\nfinal error {np.linalg.norm(error[-1]):.3f} m",
-        transform=ax.transAxes,
-        va="top",
-        color=INK_SECONDARY,
-        fontsize=9,
+    # Kept out of the axes entirely: the path crosses the top-left corner.
+    # One line, joined with a separator, so no line break can be mangled.
+    ax.set_title(
+        f"Top view — seed {episode['seed']}   ·   "
+        f"return {episode['return']:.1f}, final error {np.linalg.norm(error[-1]):.3f} m",
+        loc="left", fontsize=10,
     )
 
     ax = axes[1]
