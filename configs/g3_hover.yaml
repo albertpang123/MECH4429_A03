@@ -5,17 +5,26 @@
 # Inherits everything from base.yaml and overrides only what differs. The
 # dynamics values below are STUB values, not the agreed vehicle parameters —
 # they are the one thing that has to change once Andy's CAD numbers exist.
+#
+# —— 中文说明 ——
+# 名义悬停（无故障）的默认训练配置；train_quadrotor.py 默认用的就是这一份。
+# 继承 base.yaml，只覆盖不同的项：run / ppo / evaluation / dynamics。
+# base.yaml 里没被这里覆盖的 env、reset、observation、reward、termination、faults、seeds 照常生效。
+# 注意：train_quadrotor.py 顶部的 RUN_NAME / SEED / TIMESTEPS / N_ENVS / DEVICE
+#      会覆盖下面 run: 里的同名字段（--name / --seed / --timesteps / --n-envs / --device）。
+# 注意：下面的 dynamics（质量 0.5 kg 等）是 legacy 占位的 STUB 值；
+#      默认 env.impl: gpd（cf2x URDF）不读它，改这里不会影响 gpd 训练。
 
-extends: base.yaml
+extends: base.yaml               # 继承全局默认（env / reset / observation / reward / termination / faults / seeds）
 
 status: g3-smoke
 
 run:
-  name: g3_stub_hover
-  seed: 0
-  device: cpu
-  total_timesteps: 200000
-  n_envs: 4
+  name: g3_stub_hover            # 运行名 → 输出到 checkpoints/<name>/（被 train_quadrotor.py 的 RUN_NAME 覆盖）
+  seed: 0                        # 训练随机种子（被 SEED 覆盖）
+  device: cpu                    # 训练设备：保持 cpu（实测 GPU 更慢，且 CPU 可逐位复现）
+  total_timesteps: 200000        # 训练步数（被 TIMESTEPS 覆盖）；1M 步在 CPU 4 并行下约 10–12 分钟
+  n_envs: 4                      # 并行环境数（被 N_ENVS 覆盖）；4 个环境 × n_steps 1024 = 每次迭代 4096 样本
 
 dynamics:
   # STUB. Symmetric X with CoM-to-rotor distance L = 0.092 m:
@@ -23,34 +32,38 @@ dynamics:
   # Full precision on purpose: these values must reproduce the 200k reference
   # run exactly, and a rounded position is enough to diverge after 200k steps.
   # Replace all six values with Andy's CAD measurements at G1.
+  # 以上是 legacy（env.impl: legacy）用的占位机体参数，不是实测值；
+  # 对称 X 形、质心到旋翼 L = 0.092 m；数值保留全精度是为了复现 200k 参考 run。
+  # impl 为 gpd 时不会读这一段（机体来自 cf2x URDF）。
   rotor_positions_body_m:
-    - [ 0.06505382386916236, -0.06505382386916236]   # R0 front-right
-    - [ 0.06505382386916236,  0.06505382386916236]   # R1 front-left
-    - [-0.06505382386916236,  0.06505382386916236]   # R2 rear-left
-    - [-0.06505382386916236, -0.06505382386916236]   # R3 rear-right
-  mass_kg: 0.5
-  inertia_kgm2: [0.004, 0.004, 0.008]
-  thrust_max_per_rotor_n: 2.0
-  thrust_curve: linear
-  drag_torque_ratio_m: 0.02
-  motor_time_constant_s: 0.0
-  linear_drag_n_per_mps: 0.05
-  angular_drag_nm_per_radps: 0.005
+    - [ 0.06505382386916236, -0.06505382386916236]   # R0 front-right · 右前
+    - [ 0.06505382386916236,  0.06505382386916236]   # R1 front-left  · 左前
+    - [-0.06505382386916236,  0.06505382386916236]   # R2 rear-left   · 左后
+    - [-0.06505382386916236, -0.06505382386916236]   # R3 rear-right  · 右后
+  mass_kg: 0.5                   # 质量 kg（占位值）
+  inertia_kgm2: [0.004, 0.004, 0.008]   # 惯量 [Ixx, Iyy, Izz] kg·m²（占位值）
+  thrust_max_per_rotor_n: 2.0    # 单桨最大推力 N（占位值）
+  thrust_curve: linear           # 推力曲线：线性（占位模型；gpd 用 F = KF·RPM² 二次）
+  drag_torque_ratio_m: 0.02      # 反扭系数 κ（占位值）
+  motor_time_constant_s: 0.0     # 电机一阶滞后时间常数，0 = 理想（指令瞬时到达）
+  linear_drag_n_per_mps: 0.05    # 线性阻力系数（占位值）
+  angular_drag_nm_per_radps: 0.005   # 角速度阻尼（占位值）
 
 ppo:
-  policy: MlpPolicy
-  n_steps: 1024
-  batch_size: 256
-  n_epochs: 10
-  gamma: 0.99
-  gae_lambda: 0.95
-  learning_rate: 0.0003
-  clip_range: 0.2
-  ent_coef: 0.0
-  vf_coef: 0.5
-  max_grad_norm: 0.5
-  net_arch: [64, 64]
+  # PPO（Stable-Baselines3）超参数；想临时改某一项可在 train_quadrotor.py 的 OVERRIDES 里加 "ppo.xxx=值"
+  policy: MlpPolicy              # 策略网络类型：MLP
+  n_steps: 1024                  # 每个环境每次 rollout 采集的步数（× n_envs = 每次迭代样本数）
+  batch_size: 256                # 每次更新的小批量大小
+  n_epochs: 10                   # 每批数据重复训练的轮数（epoch）
+  gamma: 0.99                    # 折扣因子 γ
+  gae_lambda: 0.95               # GAE 的 λ（偏差/方差权衡）
+  learning_rate: 0.0003          # 学习率 3e-4
+  clip_range: 0.2                # PPO 裁剪范围 ε
+  ent_coef: 0.0                  # 熵奖励系数（0 = 不加熵）
+  vf_coef: 0.5                   # 价值函数 loss 的权重
+  max_grad_norm: 0.5             # 梯度裁剪范数上限
+  net_arch: [64, 64]             # 隐层结构：两层各 64 个神经元（170 → 64 → 64 → 4）
 
 evaluation:
-  episodes: 20
-  seed_start: 100000
+  episodes: 20                   # 评估局数（确定性，每局一个评估种子）
+  seed_start: 100000             # 评估种子起点：100000–100019，与训练种子（0–999）不重叠

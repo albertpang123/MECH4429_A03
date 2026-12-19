@@ -10,62 +10,79 @@
 # Structural values are deliberately NOT here: four rotors, their index order and
 # spin direction, the observation field list, [0,1] action bounds and the
 # quaternion layout are the interface itself and live in envs/interface.py.
+#
+# —— 中文说明 ——
+# Gate 0 接口配置，名义悬停的基准配置。
+# 每份 run 配置用 `extends: base.yaml` 继承本文件、只覆盖不同的项（见 envs/config.py）。
+# 读取配置必须用 envs.config.load_config（或 `python -m train.train_ppo --config <文件> --print-config`
+# 查看合并结果）；直接 yaml.safe_load 会丢掉所有继承来的值。
+# 结构性内容（4 个旋翼、编号顺序与转向、观测字段表、[0,1] 动作范围、四元数顺序）
+# 有意不写在这里：它们是接口本身，在 envs/interface.py 中定义。
 
 schema_version: 1
 status: proposed
 
 run:
-  name: base
-  seed: 0
+  name: base               # 运行名（结果/权重放在 checkpoints/<name>）
+  seed: 0                  # 训练随机种子
 
 env:
-  physics_hz: 240          # Andy's integrator rate
-  control_hz: 60           # policy rate; exactly 4 physics steps per action
-  episode_length_s: 10.0   # 600 control steps
-  target_position: [0.0, 0.0, 1.0]   # hold point, world ENU, m
+  physics_hz: 240          # Andy's integrator rate · 物理积分频率 Hz
+  control_hz: 60           # policy rate; exactly 4 physics steps per action · 策略频率（每条动作 4 个物理步）
+  episode_length_s: 10.0   # 600 control steps · 每局长度（秒）= 600 个控制步
+  target_position: [0.0, 0.0, 1.0]   # hold point, world ENU, m · 悬停目标点，世界系 ENU，米
   # Which implementation runs this task (see envs/env_factory.py):
   #   gpd    = envs/gpd_env.py, our task on gym-pybullet-drones' BaseAviary
   #            (default from 2026-11-10; vehicle = the published cf2x URDF)
   #   legacy = envs/quadrotor_env.py, our own physics with the placeholder
   #            vehicle below -- this is what produced the G0-G4 numbers
+  # 用哪个环境实现（见 envs/env_factory.py）：
+  #   gpd    = envs/gpd_env.py，我们的任务跑在 gym-pybullet-drones 的 BaseAviary 上
+  #            （2026-11-10 起默认；机体 = 公开的 cf2x URDF）
+  #   legacy = envs/quadrotor_env.py，自研物理 + 下面的占位机体
   impl: gpd
   # gpd's physics variant: pyb | pyb_gnd | pyb_drag | pyb_dw | pyb_gnd_drag_dw.
   # Only read when impl is gpd; "pyb" is its plain force model.
+  # gpd 的物理变体（只在 impl=gpd 时生效）：pyb 纯推力模型；
+  # pyb_gnd / pyb_drag / pyb_dw 分别加地面效应 / 阻力 / 下洗。
   gpd_physics: pyb
 
 reset:
-  position_jitter_m: 0.10
-  velocity_jitter_mps: 0.10
-  tilt_jitter_deg: 2.0
-  yaw_jitter_deg: 5.0
+  # 每局重置时的随机扰动（起点在目标点 ± 下面的范围内）
+  position_jitter_m: 0.10       # 位置扰动 ±0.10 m
+  velocity_jitter_mps: 0.10     # 初速度扰动 ±0.10 m/s
+  tilt_jitter_deg: 2.0          # 倾角扰动 ±2°
+  yaw_jitter_deg: 5.0           # 偏航扰动 ±5°
 
 observation:
-  history_len: 10          # frames stacked oldest -> newest
-  normalize: true
-  clip: 10.0               # clip after dividing by the scales
+  history_len: 10          # frames stacked oldest -> newest · 叠最近 10 帧（旧→新），17×10=170
+  normalize: true          # 归一化开关（关掉 2/3 种子会崩，见输入消融）
+  clip: 10.0               # clip after dividing by the scales · 归一化后裁剪到 ±10
   # Per-field normalisation scales (keys must match the observation layout).
+  # 各字段归一化尺度（键名必须与观测布局一致，见 envs/interface.py）
   scales:
     position_error: 1.0        # m
     linear_velocity: 1.0       # m/s
-    attitude_quaternion: 1.0   # unit quaternion
+    attitude_quaternion: 1.0   # unit quaternion · 单位四元数
     angular_velocity: 10.0     # rad/s
-    last_motor_command: 1.0    # normalised [0, 1]
+    last_motor_command: 1.0    # normalised [0, 1] · 归一化电机指令
 
 reward:
-  alive: 1.0
-  position_error: 1.0      # weight on ||p_target - p||^2
-  linear_velocity: 0.1     # weight on ||v||^2
-  action_rate: 0.01        # weight on ||u_t - u_{t-1}||^2
-  angular_rate_xy: 0.001   # weight on roll/pitch rates; yaw is NOT penalised
-  crash: -100.0
-  out_of_bounds: -100.0
+  # 每步奖励 = alive − 以下各项的加权平方惩罚；crash / out_of_bounds 是终止惩罚
+  alive: 1.0               # 存活奖励 +1/步
+  position_error: 1.0      # weight on ||p_target - p||^2 · 位置误差权重（越大悬停越准）
+  linear_velocity: 0.1     # weight on ||v||^2 · 速度阻尼
+  action_rate: 0.01        # weight on ||u_t - u_{t-1}||^2 · 抑制电机抖动
+  angular_rate_xy: 0.001   # weight on roll/pitch rates; yaw is NOT penalised · 只罚滚转/俯仰角速度，偏航不罚（允许自旋）
+  crash: -100.0            # 坠毁终止惩罚
+  out_of_bounds: -100.0    # 出界终止惩罚
 
 termination:
-  crash_z: 0.05            # CoM below this -> crash, m
-  max_xy_radius: 5.0       # horizontal distance from origin, m
-  max_z: 3.0               # m
-  tilt_limit_deg: null     # unused in v1: yaw spin is allowed
-  use_ground_contact: false  # TBD: Andy/Joe decide whether PyBullet contacts are used
+  crash_z: 0.05            # CoM below this -> crash, m · 质心低于此高度判坠毁（所有报告实验用 --set 改成 0.2）
+  max_xy_radius: 5.0       # horizontal distance from origin, m · 水平出界半径
+  max_z: 3.0               # m · 高度上限
+  tilt_limit_deg: null     # unused in v1: yaw spin is allowed · v1 未用：允许自旋
+  use_ground_contact: false  # TBD: Andy/Joe decide whether PyBullet contacts are used · 待定：坠毁判据是否用地面接触
 
 dynamics:
   # Which integrator runs underneath the shared step()/reset() interface.
@@ -73,6 +90,9 @@ dynamics:
   # "pybullet" = the same model on the PyBullet engine (envs/pybullet_dynamics.py),
   #              which additionally gives real ground contact.
   # Adding a choice here changes nothing for runs that do not ask for it.
+  # 共享 step()/reset() 接口下面的积分器：numpy = 手写 6-DOF 占位模型；
+  # pybullet = 同一模型跑在 PyBullet 上（额外有真实地面接触）。
+  # 只在 legacy 实现下生效；impl=gpd 时不会读这里。
   backend: numpy
   # Owned by Andy (G1). Null means "not agreed yet"; a run config must fill each
   # of these in before training (StubParams.from_config names the owner on error).
@@ -81,29 +101,33 @@ dynamics:
   # R0 front-right / R1 front-left / R2 rear-left / R3 rear-right order.
   # For a symmetric X with CoM-to-rotor distance L, each rotor is at
   # (+-L/sqrt(2), +-L/sqrt(2)); envs.interface.nominal_x_positions(L) gives them.
-  rotor_positions_body_m: null   # [[x, y] x 4], m, body FLU
-  mass_kg: null
-  inertia_kgm2: null       # [Ixx, Iyy, Izz] about the CoM, body frame
-  thrust_max_per_rotor_n: null
-  thrust_curve: linear     # f = T_max * u_applied
-  drag_torque_ratio_m: null  # kappa = rotor torque / thrust, N*m/N
-  motor_time_constant_s: 0.0  # first-order lag; 0 = ideal actuator
+  # 以下由 Andy（G1）负责；null = 尚未确定，训练前必须填上（报错时会点名负责人）。
+  # 旋翼位置是机体数据（不是接口）：填 CAD 实测值，(x 前, y 左)，单位米，相对质心，
+  # 固定顺序 R0 右前 / R1 左前 / R2 左后 / R3 右后；对称 X、臂长 L 时为 (±L/√2, ±L/√2)。
+  # 注意：impl=gpd 时机体是公开的 cf2x URDF，不读这里的动力学参数。
+  rotor_positions_body_m: null   # [[x, y] x 4], m, body FLU · 4 个旋翼位置
+  mass_kg: null            # 质量 kg
+  inertia_kgm2: null       # [Ixx, Iyy, Izz] about the CoM, body frame · 惯量（机体系，绕质心）
+  thrust_max_per_rotor_n: null   # 单桨最大推力 N
+  thrust_curve: linear     # f = T_max * u_applied · 推力曲线：线性
+  drag_torque_ratio_m: null  # kappa = rotor torque / thrust, N*m/N · 反扭系数 κ
+  motor_time_constant_s: 0.0  # first-order lag; 0 = ideal actuator · 电机一阶滞后时间常数，0 = 理想
 
 faults:
-  enabled: true
-  mode: nominal            # nominal | fixed | random
+  enabled: true            # 故障模块开关
+  mode: nominal            # nominal | fixed | random · 名义（无故障）/ 固定故障 / 随机故障
   fixed:
-    rotor_id: 0            # 0..3, see docs/rotor_layout.svg
-    failure_time_s: 4.0    # quantised to the control grid by the environment
-    effectiveness: 0.0     # complete loss
+    rotor_id: 0            # 0..3, see docs/rotor_layout.svg · 哪根桨失效（R0 右前 R1 左前 R2 左后 R3 右后）
+    failure_time_s: 4.0    # quantised to the control grid by the environment · 失效时刻（秒，按控制步取整）
+    effectiveness: 0.0     # complete loss · 失效后剩余推力比例（0 = 完全停转，0.5 = 半推力）
   random:
-    rotor_id: [0, 1, 2, 3]
-    failure_time_s: [2.0, 8.0]
-    effectiveness: 0.0
-    initial_position_jitter_m: 0.05
-    initial_velocity_jitter_mps: 0.05
-    initial_tilt_jitter_deg: 2.0
+    rotor_id: [0, 1, 2, 3]         # 随机选择失效旋翼
+    failure_time_s: [2.0, 8.0]     # 失效时刻均匀分布 U[2, 8] s
+    effectiveness: 0.0             # 完全失效
+    initial_position_jitter_m: 0.05      # 随机模式下的初始位置扰动 ±0.05 m
+    initial_velocity_jitter_mps: 0.05    # ±0.05 m/s
+    initial_tilt_jitter_deg: 2.0         # ±2°
 
 seeds:
-  train: [0, 999]
-  eval: [100000, 100999]
+  train: [0, 999]          # 训练种子范围
+  eval: [100000, 100999]   # 预留评估种子范围（与训练种子不重叠）
