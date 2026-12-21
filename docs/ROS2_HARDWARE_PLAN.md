@@ -1,6 +1,6 @@
 # ROS 2 真机链路方案（仿真优先） — Ubuntu 侧执行指南
 
-**日期：** 2026-12-19
+**日期：** 2026-12-19（2026-12-21 更新：补充模型文件 / 部署说明、真机先用固件 PID 的 B0 阶段、阶段 B 拆分、里程碑调整）
 **目标读者：** 在 Ubuntu 22.04 上协助搭建 ROS 2 链路的 agent / 开发者
 **对应任务：** 2026-12-17 组会后导师第 1 条——"打通 ROS 真机操作；ROS 起数据通信作用，连接传感器、策略程序和飞控接口；后续真机实验前**先在仿真里验证 ROS 接口**"。
 
@@ -16,9 +16,15 @@
                                                        ↑                               │
                                                        └────── 下一时刻状态 ←──────────┘
 
-阶段 B（真机，等硬件就位）
-  Vicon pose --> vicon_bridge --/a03/state--> policy_node --/a03/motor_cmd--> crazyflie_bridge --> Crazyflie
+阶段 B0（真机链路先通：用 Crazyflie 固件自带 PID，不接 RL 策略，等硬件就位）
+  Vicon pose --> vicon_bridge --/a03/state--> setpoint_bridge --> Crazyflie（原厂固件 PID，收姿态/推力 setpoint）--> 机体
+  （目的：先把 Vicon → ROS 2 → 飞控 → 机体、遥测、急停、日志 全部跑通；这一步不需要训练/写 PID）
+
+阶段 B1（RL 策略上真机）
+  Vicon pose --> vicon_bridge --/a03/state--> policy_node --/a03/motor_cmd--> crazyflie_bridge --> Crazyflie（需固件旁路/替换板载 PID）
 ```
+
+> 注意：阶段 A 用我们训练的 RL 策略验证 ROS 接口；阶段 B0 用固件 PID 验证**真机链路**；阶段 B1 再把 RL 策略接上（4 路 throttle 直接下发）。B0 → B1 分开做，避免第一次真机飞行就依赖未验证的模型。
 
 **验收标准（阶段 A）**：用 checkpoint `checkpoints/g4_rotor1_cz020_2m`、seed 100000、配置 `checkpoints/g4_rotor1_cz020_2m/meta.json` 里的完整 config，经 ROS 2 链路跑一回合，结果与离线评估一致：
 
@@ -86,6 +92,16 @@ action = np.clip(np.asarray(action).reshape(-1), 0.0, 1.0)
 ```
 
 如需覆盖参数：`apply_override(config, "faults.fixed.failure_time_s=4.0")`（仅仿真 bridge 用；策略节点不需要）。
+
+### 2.6 模型文件与部署（训练产物是什么、怎么上线）
+
+- **训练产物**（`checkpoints/<run>/`）：
+  - `model.zip`：SB3 PPO 策略权重（MLP 170→64→64→4，约 1.5 万参数，fp32 ≈ 60 KB）；
+  - `config.yaml` / `meta.json`：本次完整配置 + hash（**必须与 `model.zip` 一起部署**——观测的 `history_len` / `scales` / `clip` / 目标点 / `control_hz` 都在 `meta.json` 的 `config` 里；只拷 `model.zip` 不够）；
+  - `logs/`、`results/<run>/learning_curve.png`：训练记录，不是部署文件。
+- **PC 端部署（先做）**：`policy_node` 在 Ubuntu PC 上 `PPO.load(..., device="cpu")`，60 Hz 推理；模型很小，CPU 足够。部署时必须保证输入与训练一致：世界系 ENU、body→world 四元数 scalar-last `(x,y,z,w)`、`w ≥ 0`、目标 (0,0,1)、上一控制步指令、初始帧重复 10 次——用 `ObservationBuffer.from_config(meta["config"])` 即可。推理用 `deterministic=True`。
+- **机载部署（以后可选）**：把 15k 参数导出为 C 数组放进 STM32F405 固件（≈ 60 KB）机上推理；仍要绕过固件默认 PID（见 §5）。不在本次范围内。
+- 不要把故障编号/时刻/有效性喂给网络（训练时观测里就没有）。
 
 ---
 
@@ -207,6 +223,10 @@ ros2 launch a03_policy sim_demo.launch.py checkpoint_dir:=checkpoints/g4_rotor1_
 
 ## 5. 阶段 B：真机侧要接的东西（先不用做，但要知道）
 
+**先后顺序**：先 **B0**（固件自带 PID 把 Vicon→ROS 2→飞控→机体的链路、悬停、急停、日志跑通）→ 再 **B1**（换我们的 RL 策略：4 路 throttle 下发）。B0 不需要写 PID、不需要训练，直接用 Crazyflie 原厂固件的姿态/位置 PID。
+
+**PID 基线与本链路的关系（避免混淆）**：仿真里的对比基线 PID（上游 `third_party/gym_pybullet_drones/control/DSLPIDControl.py`，串级 PID + 固定 mixer；需要时在 gpd 环境里正常名义悬停、断桨后失效，作为 RL 对照）是**另一项独立任务**，不属于本 ROS 链路的验收；PID 不需要训练，只是调好的增益。
+
 1. **Vicon → `/a03/state`**：Vicon 系统需提供 ROS 2 pose 话题（问清实验室 Vicon 的接口：Datastream SDK / VRPN / 现有 bridge）。写 `vicon_bridge` 订阅 pose → 转为 `nav_msgs/Odometry`（注意坐标轴是否 ENU、四元数顺序、时间戳；需要标定/坐标变换一次）。拿到的是位置/姿态，速度可由差分/估计算。
 2. **Crazyflie 通信**：`crazyflie-lib-python (cflib)` + Crazyradio 2.0/PA；Linux 需装 udev rules（`crazyflie-lib-python` 自带脚本）；参考 `MECH4429/Reference/rl_guidance_node`（`policy_node.py`、`hardware_experiments/`、`README`）看它如何与 Crazyflie + Lighthouse/Vicon 交互（它是 ROS 2 节点）。
 3. **最关键的未决点：电机指令怎么下发给 Crazyflie**。Crazyflie 固件默认跑板载 PID，收的是姿态/推力设定（roll/pitch/yaw/thrust）；我们的策略输出的是 4 路 throttle。要直接施加 throttle，需要：
@@ -225,9 +245,11 @@ ros2 launch a03_policy sim_demo.launch.py checkpoint_dir:=checkpoints/g4_rotor1_
 - [ ] **M2 ROS 仿真闭环**：`sim_demo.launch.py` 跑 `g4_rotor1_cz020_2m` seed 100000 → 600 步、`time_limit`、末误差 ≈ 0.079 m、峰值 ≈ 0.167 m（与 `eval` 离线一致）；`g3_nominal_gpd_cz020_1m` → 600 步、末误差 ≈ 0.013 m。
 - [ ] **M3 时序**：实测 60 Hz 周期、状态→动作→step 的延迟（记均值/最大）。
 - [ ] **M4 Vicon bridge**：Vicon pose 话题 → `/a03/state`（标定后）。
-- [ ] **M5 台架**：Crazyradio 连上，拆桨，电机指令阶梯测试，急停测试。
-- [ ] **M6 真机悬停**：网内/系留，名义策略（先不用故障）。
-- [ ] **M7 真机故障**：固件注入单桨失效，逐步复现仿真结论（注意安全）。
+- [ ] **M5 台架**：Crazyradio 连上，拆桨，固件 PID 链路 + 急停测试（B0 准备）。
+- [ ] **M6 真机链路（B0，固件 PID）**：Vicon → ROS 2 → 飞控 setpoint → Crazyflie 原厂 PID，网内/系留稳定悬停；遥测、急停、日志可用。**不需要 RL 模型。**
+- [ ] **M7 电机接口（B1 前提）**：确认并实现 4 路 throttle 如何下发到 Crazyflie（固件旁路/替换板载 PID；throttle→PWM/推力映射），拆桨台架验证。
+- [ ] **M8 RL 策略真机悬停（B1）**：网内/系留，加载 `model.zip` + `meta.json`，名义策略先飞稳（先不用故障）。
+- [ ] **M9 真机故障**：固件注入单桨失效，逐步复现仿真结论（注意安全）。
 
 ---
 
@@ -245,4 +267,5 @@ ros2 launch a03_policy sim_demo.launch.py checkpoint_dir:=checkpoints/g4_rotor1_
 
 1. 改动文件列表 + 新增 ROS 包路径；
 2. M0–M3 的运行命令与输出（特别是指纹、pytest 数量、M2 的步数/末误差/峰值误差、延迟统计）；
-3. 遇到的问题（Python 3.10/3.12、rclpy/torch 安装、Vicon 接口未知点）。
+3. 遇到的问题（Python 3.10/3.12、rclpy/torch 安装、Vicon 接口未知点）；
+4. 部署确认：`model.zip` + `meta.json` 一起用、`ObservationBuffer.from_config(meta["config"])`、deterministic；不要只拷 `model.zip`。
